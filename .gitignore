@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+dist/
+.venv/
+*.json.tmp
+kibo_farm_state.json
