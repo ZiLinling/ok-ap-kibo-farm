@@ -53,7 +53,7 @@ _ELEMENT_ALIASES = {
 
 _PREFIX_RE = re.compile(r"^(?:異彩の|翼彩の|异彩の|星彩の|異彩|翼彩|异彩|星彩|闪光|色違いの)")
 _DASH_RE = re.compile(r"[ー―−‐\-~〜]")
-_SPACE_RE = re.compile(r"[\s·・•‧。,.、!！?？「」『』()（）\[\]【】]+")
+_SPACE_RE = re.compile(r"[\s·・•‧。,.、!！?？「」『』()（）\[\]【】_'\":：;；“”]+")
 _NO_RE = re.compile(r"N[O0Q]\.?\s*0*(\d+)\s*([A-Za-z]?)", re.IGNORECASE)
 _SMALL_KANA_TRANS = str.maketrans({
     "ァ": "ア", "ィ": "イ", "ゥ": "ウ", "ェ": "エ", "ォ": "オ",
@@ -307,9 +307,13 @@ class KiboFarmStore:
     ) -> KiboEntry:
         norm_no = normalize_kibo_no(no) or no.strip()
         existing = self.entries.get(norm_no)
-        farmed = bool(existing.farmed) if (existing and preserve_farmed) else False
+        # 图鉴实时进度为真值来源：明确读到未完成 (N/M, N < M) 时自动清除旧的 farmed 假阳性标记
         if skill_done:
             farmed = True
+        elif not preserve_farmed:
+            farmed = False
+        else:
+            farmed = bool(existing.farmed) if (existing and skill_target <= 0) else False
         entry = KiboEntry(
             no=norm_no,
             name=name.strip(),

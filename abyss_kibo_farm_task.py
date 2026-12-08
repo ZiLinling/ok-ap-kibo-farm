@@ -777,6 +777,18 @@ class AbyssKiboFarmTask(BaseGameTask):
         return self._crop_rel(frame, sx - 0.024, sy - 0.040, sx + 0.024, sy + 0.040)
 
     _HOUSE_LABEL_RE = re.compile(r"(?:小屋|ハウス|仓库|倉庫|ボックス|box|\d+号)", re.IGNORECASE)
+    _DRAWER_COL_XS = (0.080, 0.155, 0.230, 0.305, 0.381)
+
+    class _PillOcrBox:
+        __slots__ = ("x", "y", "width", "height", "name", "confidence")
+
+        def __init__(self, x: int, y: int, width: int, height: int, name: str, confidence: float):
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+            self.name = name
+            self.confidence = confidence
 
     def _read_kibo_house_label(self, frame) -> str:
         """读取左侧奇波抽屉顶部的分仓名称（如 奇波小屋1号 / キボハウス1）；筛选合并时若未显示则返回空串。"""
@@ -787,6 +799,267 @@ class AbyssKiboFarmTask(BaseGameTask):
         if text and self._HOUSE_LABEL_RE.search(text):
             return text
         return ""
+
+    def _detect_drawer_name_pills(self, frame) -> list[tuple[int, int, int, int]]:
+        """基于 5 列固定网格与深灰名牌条行投影，精准切出左侧仓库所有奇波名字胶囊，彻底避开上方像素立绘与底座干扰。"""
+        if frame is None or frame.size == 0:
+            return []
+        h, w = frame.shape[:2]
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        S = hsv[:, :, 1]
+        V = hsv[:, :, 2]
+
+        is_dark = (S <= 60) & (V >= 28) & (V <= 170)
+        is_white = (S <= 60) & (V >= 165)
+        is_neutral = (S <= 65)
+        hgrad = np.abs(np.diff(gray.astype(np.int16), axis=1))
+        hgrad = np.pad(hgrad, ((0, 0), (0, 1)))
+
+        y_min = int(h * 0.225)
+        y_max = int(h * 0.850)
+        if y_max <= y_min + 20:
+            return []
+
+        pill_h = max(8, int(round(h * 0.0165)))
+        half_pw = max(10, int(round(w * 0.019)))
+        kernel = np.ones(pill_h, dtype=np.float32) / pill_h
+        gap_start = pill_h // 2 + max(2, int(round(h * 0.004)))
+        gap_len = max(4, int(round(h * 0.014)))
+        k_gap = np.ones(gap_len, dtype=np.float32) / gap_len
+        gap_shift = gap_start + gap_len // 2
+
+        col_scores = np.zeros((len(self._DRAWER_COL_XS), y_max - y_min), dtype=np.float32)
+        for ci, cx_rel in enumerate(self._DRAWER_COL_XS):
+            cx = int(round(cx_rel * w))
+            x1 = max(0, cx - half_pw)
+            x2 = min(w, cx + half_pw)
+            if x2 <= x1:
+                continue
+            dark_y = is_dark[y_min:y_max, x1:x2].mean(axis=1)
+            white_y = is_white[y_min:y_max, x1:x2].mean(axis=1)
+            neut_y = is_neutral[y_min:y_max, x1:x2].mean(axis=1)
+            grad_y = hgrad[y_min:y_max, x1:x2].mean(axis=1)
+
+            d_avg = np.convolve(dark_y, kernel, mode="same")
+            w_avg = np.convolve(white_y, kernel, mode="same")
+            n_avg = np.convolve(neut_y, kernel, mode="same")
+            g_avg = np.convolve(grad_y, kernel, mode="same")
+
+            gap_dark = np.convolve(dark_y, k_gap, mode="same")
+            below_dark = np.roll(gap_dark, -gap_shift)
+            below_dark[-gap_shift:] = 0.0
+
+            # 真名牌胶囊：核心深灰占比高 + 含白字横向纹理梯度 + 紧贴下方是干净浅灰行间距（排除立绘底座误锁）
+            valid = (
+                (d_avg >= 0.34)
+                & (w_avg >= 0.02)
+                & (n_avg >= 0.76)
+                & (g_avg >= 2.0)
+                & (below_dark <= 0.16)
+            )
+            col_scores[ci] = np.where(valid, d_avg * np.minimum((g_avg + 4.0) / 22.0, 1.5) * n_avg, 0.0)
+
+        row_profile = col_scores.sum(axis=0)
+        min_dist = int(round(h * 0.095))
+        peaks: list[int] = []
+        prof = row_profile.copy()
+        while True:
+            idx = int(np.argmax(prof))
+            if float(prof[idx]) < 0.06:
+                break
+            peaks.append(y_min + idx)
+            prof[max(0, idx - min_dist):min(len(prof), idx + min_dist + 1)] = 0.0
+        peaks.sort()
+
+        pills: list[tuple[int, int, int, int]] = []
+        crop_half_w = max(18, int(round(w * 0.035)))
+        crop_half_h = max(7, int(round(h * 0.012)))
+        for py_center in peaks:
+            local_i = py_center - y_min
+            lo = max(0, local_i - 4)
+            hi = min(col_scores.shape[1], local_i + 5)
+            for ci, cx_rel in enumerate(self._DRAWER_COL_XS):
+                cx = int(round(cx_rel * w))
+                best_local = int(np.argmax(col_scores[ci, lo:hi])) + lo
+                if col_scores[ci, best_local] < 0.03:
+                    continue
+                cy = y_min + best_local
+                x1 = max(0, cx - crop_half_w)
+                x2 = min(w, cx + crop_half_w)
+                y1 = max(0, cy - crop_half_h)
+                y2 = min(h, cy + crop_half_h)
+                if x2 > x1 + 8 and y2 > y1 + 4:
+                    pills.append((x1, y1, x2 - x1, y2 - y1))
+        return pills
+
+    def _extract_clean_pill_crop(self, frame, cx: int, cy: int) -> np.ndarray:
+        """从深灰名牌胶囊内部精准裁切纯文字区域并补齐统一深灰底边（严格贴合 rec.onnx 48px 输入，去除立绘底座与圆角白边干扰）。"""
+        h, w = frame.shape[:2]
+        sw = max(24, int(round(w * 0.039)))
+        sh = max(8, int(round(h * 0.015)))
+        x0, y0 = max(0, cx - sw), max(0, cy - sh)
+        x1, y1 = min(w, cx + sw), min(h, cy + sh)
+        patch = frame[y0:y1, x0:x1, :3]
+        if patch.size == 0:
+            return np.full((48, 96, 3), 76, dtype=np.uint8)
+
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        S, V = hsv[:, :, 1], hsv[:, :, 2]
+
+        ph, pw = gray.shape
+        mid_x = min(pw - 1, max(0, cx - x0))
+        mid_y = min(ph - 1, max(0, cy - y0))
+
+        # 1) 定位胶囊垂直净区间 [ty1, ty2]，避开上方立绘底座边缘
+        core_x1 = max(0, mid_x - int(w * 0.020))
+        core_x2 = min(pw, mid_x + int(w * 0.020))
+        dark_in_core = (
+            (S[:, core_x1:core_x2] <= 60)
+            & (V[:, core_x1:core_x2] >= 30)
+            & (V[:, core_x1:core_x2] <= 165)
+        ).mean(axis=1)
+        y_lo, y_hi = max(0, mid_y - 3), min(ph, mid_y + 4)
+        best_y = int(np.argmax(dark_in_core[y_lo:y_hi])) + y_lo
+        ty1 = best_y
+        while ty1 > 0 and dark_in_core[ty1 - 1] >= 0.35:
+            ty1 -= 1
+        ty2 = best_y
+        while ty2 + 1 < ph and dark_in_core[ty2 + 1] >= 0.35:
+            ty2 += 1
+        max_pill_h = max(8, int(round(h * 0.020)))
+        if ty2 - ty1 + 1 > max_pill_h:
+            ty1 = ty2 - max_pill_h + 1
+
+        # 2) 用整条垂直带（内缩前）确定胶囊水平范围：胶囊内每列上下边距必含深灰像素，胶囊外则全为浅灰底
+        full_v = V[ty1:ty2 + 1, :]
+        full_s = S[ty1:ty2 + 1, :]
+        col_is_pill = (full_v.min(axis=0) <= 152) & (np.median(full_s, axis=0) <= 60)
+        tx1 = mid_x
+        while tx1 > 0 and col_is_pill[tx1 - 1]:
+            tx1 -= 1
+        tx2 = mid_x
+        while tx2 + 1 < pw and col_is_pill[tx2 + 1]:
+            tx2 += 1
+
+        # 1080p 及以上内缩 1px，剥离上下抗锯齿边与底座接缝
+        if ty2 - ty1 >= 10:
+            ty1 += 1
+            ty2 -= 1
+
+        # 内缩切掉左右圆角弧边，防止被误读成括号或杂字符
+        cap_trim = max(2, int(round(w * 0.0022)))
+        if tx2 - tx1 > cap_trim * 2 + 10:
+            tx1 += cap_trim
+            tx2 -= cap_trim
+
+        # 3) 贴紧白色字迹左右边界，外侧统一用胶囊纯色深灰补边
+        inner_g = gray[ty1:ty2 + 1, tx1:tx2 + 1]
+        if inner_g.size > 0:
+            bg_val = int(np.percentile(inner_g, 20))
+            text_cols = np.where(inner_g.max(axis=0) >= max(bg_val + 42, 142))[0]
+            if len(text_cols) >= 3:
+                pad_x = max(1, int(round(w * 0.0015)))
+                lx1 = max(0, int(text_cols[0]) - pad_x)
+                lx2 = min(inner_g.shape[1] - 1, int(text_cols[-1]) + pad_x)
+                tx1, tx2 = tx1 + lx1, tx1 + lx2
+
+        clean = patch[ty1:ty2 + 1, tx1:tx2 + 1]
+        if clean.shape[0] < 4 or clean.shape[1] < 6:
+            clean = patch
+
+        bg_color = tuple(int(v) for v in np.percentile(clean.reshape(-1, 3), 18, axis=0))
+        scale = max(1.0, 34.0 / max(clean.shape[0], 1))
+        up = cv2.resize(clean, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        return cv2.copyMakeBorder(up, 7, 7, 14, 14, cv2.BORDER_CONSTANT, value=bg_color)
+
+    def _ocr_drawer_name_pills(self, frame):
+        """对左侧奇波抽屉做名牌胶囊内部精裁 + 批量定向 OCR，避免整图 det 漏框与圆角/立绘底座干扰。"""
+        pills = self._detect_drawer_name_pills(frame)
+        if len(pills) < 2:
+            return []
+
+        raw_crops: list[np.ndarray] = [
+            self._extract_clean_pill_crop(frame, px + pw // 2, py + ph // 2)
+            for px, py, pw, ph in pills
+        ]
+
+        results: list[AbyssKiboFarmTask._PillOcrBox] = []
+
+        # 优先路径：直接批量调用 onnxocr 的 text_recognizer（跳过易漏框的 det，速度更快且召回接近 100%）
+        ocr_lib = None
+        try:
+            if hasattr(self, "executor") and self.executor is not None:
+                ocr_lib = self.executor.ocr_lib("default")
+        except Exception:
+            ocr_lib = None
+
+        text_recognizer = getattr(ocr_lib, "text_recognizer", None) if ocr_lib is not None else None
+        if callable(text_recognizer):
+            try:
+                rec_out = text_recognizer(raw_crops)
+                rec_list = rec_out[0] if isinstance(rec_out, tuple) else rec_out
+
+                # 对少量低置信度胶囊补做一次白底黑字反色增强识别，兜底复杂汉字/浊音假名
+                retry_indices: list[int] = []
+                retry_crops: list[np.ndarray] = []
+                for idx, (txt, sc) in enumerate(rec_list):
+                    if not txt or float(sc) < 0.80:
+                        gray = cv2.cvtColor(raw_crops[idx], cv2.COLOR_BGR2GRAY)
+                        inv = 255 - gray
+                        lo_p, hi_p = np.percentile(inv, [5, 78])
+                        if hi_p > lo_p + 10:
+                            inv = np.clip((inv.astype(np.float32) - lo_p) * (255.0 / (hi_p - lo_p)), 0, 255).astype(np.uint8)
+                        inv = cv2.copyMakeBorder(inv, 4, 4, 10, 10, cv2.BORDER_CONSTANT, value=255)
+                        retry_indices.append(idx)
+                        retry_crops.append(cv2.cvtColor(inv, cv2.COLOR_GRAY2BGR))
+
+                retry_map: dict[int, tuple[str, float]] = {}
+                if retry_crops:
+                    r_out = text_recognizer(retry_crops)
+                    r_list = r_out[0] if isinstance(r_out, tuple) else r_out
+                    for idx, item in zip(retry_indices, r_list):
+                        retry_map[idx] = (str(item[0] or "").strip(), float(item[1] or 0.0))
+
+                for idx, ((px, py, pw, ph), (txt, sc)) in enumerate(zip(pills, rec_list)):
+                    t1, s1 = str(txt or "").strip(), float(sc or 0.0)
+                    t2, s2 = retry_map.get(idx, ("", 0.0))
+                    if t1 and s1 >= 0.25:
+                        results.append(self._PillOcrBox(px, py, pw, ph, t1, s1))
+                    if t2 and s2 >= 0.35 and normalize_kibo_name(t2) != normalize_kibo_name(t1):
+                        results.append(self._PillOcrBox(px, py, pw, ph, t2, s2))
+
+                if results:
+                    return results
+            except Exception as e:
+                self.log_info(f"[提示] 名牌定向批量识别回退至标准 OCR: {e}")
+
+        # 通用兼容路径（非 onnxocr 后端）：将干净的名牌胶囊竖向拼在纯色画布上再走 self.ocr
+        try:
+            max_cw = max(c.shape[1] for c in raw_crops)
+            slot_h = 74
+            canvas = np.full((slot_h * len(raw_crops) + 20, max_cw + 40, 3), 224, dtype=np.uint8)
+            for idx, crop in enumerate(raw_crops):
+                ch, cw = crop.shape[:2]
+                y0 = 10 + idx * slot_h + max(0, (slot_h - ch) // 2)
+                x0 = 20
+                canvas[y0:y0 + ch, x0:x0 + cw] = crop
+            strip_boxes = self.ocr(0.0, 0.0, 1.0, 1.0, frame=canvas, threshold=0.25)
+            for b in strip_boxes:
+                txt = (b.name or "").strip()
+                if not txt:
+                    continue
+                idx = int((b.y + b.height * 0.5 - 10) // slot_h)
+                if 0 <= idx < len(pills):
+                    px, py, pw, ph = pills[idx]
+                    results.append(self._PillOcrBox(px, py, pw, ph, txt, float(getattr(b, "confidence", 0.8))))
+            if results:
+                return results
+        except Exception:
+            pass
+
+        return []
 
     def _equip_one_slot_from_element(
         self,
@@ -818,6 +1091,8 @@ class AbyssKiboFarmTask(BaseGameTask):
 
         visited_houses: set[str] = set()
         saw_valid_labels = 0
+        seen_raw_names: list[str] = []
+        seen_raw_norm: set[str] = set()
         failed_nos_this_pass: set[str] = set()
         near_misses: dict[str, tuple[str, float]] = {}
         completed_all_houses = False
@@ -845,36 +1120,54 @@ class AbyssKiboFarmTask(BaseGameTask):
                     return None
 
                 h, w = frame.shape[:2]
-                boxes = self.ocr(
-                    0.020, 0.228, 0.428, 0.848,
-                    frame=frame,
-                    threshold=0.25,
-                    target_height=1800,
-                )
-                saw_valid_labels += len(boxes)
+                pill_boxes = self._ocr_drawer_name_pills(frame)
+                boxes = list(pill_boxes)
 
-                best_hit: tuple[KiboEntry, object, float, float] | None = None
-                for box in sorted(boxes, key=lambda b: (b.y, b.x)):
-                    text = (box.name or "").strip()
-                    if not text:
-                        continue
-                    is_wide_merged = (box.width / w) >= 0.088
-                    for entry in remaining_by_no.values():
-                        if entry.no in failed_nos_this_pass:
+                def _match_candidates(cand_boxes):
+                    hit = None
+                    for box in sorted(cand_boxes, key=lambda b: (b.y, b.x)):
+                        text = (box.name or "").strip()
+                        if not text:
                             continue
-                        score, center_ratio = match_name_in_box(text, entry.name, allow_merged=is_wide_merged)
-                        if score >= 0.78:
-                            claimed, other_lbl, other_sc = is_claimed_by_other_entry(
-                                text, entry, score, store.entries, allow_merged=is_wide_merged
-                            )
-                            if claimed:
+                        is_wide_merged = (box.width / w) >= 0.088
+                        for entry in remaining_by_no.values():
+                            if entry.no in failed_nos_this_pass:
                                 continue
-                            if best_hit is None or score > best_hit[2]:
-                                best_hit = (entry, box, score, center_ratio)
-                        elif score >= 0.55:
-                            prev_nm = near_misses.get(entry.no)
-                            if prev_nm is None or score > prev_nm[1]:
-                                near_misses[entry.no] = (text, score)
+                            score, center_ratio = match_name_in_box(text, entry.name, allow_merged=is_wide_merged)
+                            if score >= 0.78:
+                                claimed, other_lbl, other_sc = is_claimed_by_other_entry(
+                                    text, entry, score, store.entries, allow_merged=is_wide_merged
+                                )
+                                if claimed:
+                                    continue
+                                if hit is None or score > hit[2]:
+                                    hit = (entry, box, score, center_ratio)
+                            elif score >= 0.55:
+                                prev_nm = near_misses.get(entry.no)
+                                if prev_nm is None or score > prev_nm[1]:
+                                    near_misses[entry.no] = (text, score)
+                    return hit
+
+                best_hit = _match_candidates(pill_boxes)
+                # 双引擎并集兜底：定向胶囊未命中目标时，同帧补跑标准整区 OCR，确保零回退
+                if best_hit is None:
+                    std_boxes = self.ocr(
+                        0.020, 0.228, 0.428, 0.848,
+                        frame=frame,
+                        threshold=0.25,
+                        target_height=1800,
+                    )
+                    if std_boxes:
+                        boxes.extend(std_boxes)
+                        best_hit = _match_candidates(std_boxes)
+
+                saw_valid_labels += len(boxes)
+                for b in boxes:
+                    raw_t = (b.name or "").strip()
+                    norm_t = normalize_kibo_name(raw_t)
+                    if norm_t and len(norm_t) >= 2 and norm_t not in seen_raw_norm:
+                        seen_raw_norm.add(norm_t)
+                        seen_raw_names.append(raw_t)
 
                 if best_hit is not None:
                     entry, box, score, center_ratio = best_hit
@@ -1014,6 +1307,10 @@ class AbyssKiboFarmTask(BaseGameTask):
                 ]
                 if nm_notes:
                     self.log_info(f"[{element}] 疑似 OCR 近似未达阈值: {', '.join(nm_notes[:8])}")
+                if seen_raw_names:
+                    preview = ", ".join(seen_raw_names[:50])
+                    suffix = f" ...等共 {len(seen_raw_names)} 种" if len(seen_raw_names) > 50 else f" (共 {len(seen_raw_names)} 种)"
+                    self.log_info(f"[{element}] 本轮仓库名牌 OCR 实际识别到: {preview}{suffix}")
                 for entry in truly_missing:
                     store.mark_missing(entry.no)
                 watchdog.beat()
