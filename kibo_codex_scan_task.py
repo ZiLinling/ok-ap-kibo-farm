@@ -145,13 +145,38 @@ class KiboCodexScanTask(BaseGameTask):
         return float(np.mean(colored)) >= 0.20
 
     def _is_strip_right_empty(self, frame) -> bool:
-        """检测底部横栏右侧 (0.76..0.845) 是否已露出模糊空背景（有卡片 Canny 边缘 ~0.18，空背景 ~0.00）。"""
-        patch = self._crop_rel(frame, 0.760, 0.822, 0.845, 0.942)
+        """检测底部横栏右侧可视区 (0.785..0.828) 是否已露出模糊空背景（有卡片 Canny 边缘 ~0.18，空背景 ~0.00）。"""
+        patch = self._crop_rel(frame, 0.785, 0.822, 0.828, 0.942)
         if patch.size == 0:
             return False
         gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
         edge_ratio = float(np.mean(cv2.Canny(gray, 60, 150) > 0))
-        return edge_ratio < 0.02
+        return edge_ratio < 0.025
+
+    def _detect_right_edge_partial_card(
+        self,
+        frame,
+        strip_slots: list[tuple[float, str, object]],
+    ) -> tuple[float, object] | None:
+        """检测物理触底回弹后卡在最右边缘半截露出的已解锁卡片（其右上青蓝徽章被裁切在 0.830 外，但左侧彩体可见可点）。"""
+        if frame is None or not strip_slots:
+            return None
+        last_cx = max(cx for cx, _, _ in strip_slots)
+        est_cx = last_cx + 0.086
+        x1 = max(0.765, est_cx - 0.030)
+        x2 = min(0.828, est_cx + 0.030)
+        if x2 - x1 < 0.016:
+            return None
+        patch = self._crop_rel(frame, x1, 0.848, x2, 0.942)
+        if patch.size == 0:
+            return None
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        sat_ratio = float(np.mean((hsv[:, :, 1] >= 45) & (hsv[:, :, 2] >= 55)))
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        edge_ratio = float(np.mean(cv2.Canny(gray, 40, 110) > 0))
+        if sat_ratio >= 0.20 and edge_ratio >= 0.08:
+            return (x1 + x2) * 0.5, perceptual_hash(patch)
+        return None
 
     # ── 图鉴属性筛选（中/日服双兼容）─────────────────────
     def _select_codex_element(self, element: str, watchdog: TaskWatchdog) -> bool:
@@ -363,17 +388,21 @@ class KiboCodexScanTask(BaseGameTask):
         crop = self._crop_rel(frame, 0.19, 0.82, 0.84, 0.94)
         return cv2.resize(crop, (160, 40)).astype(np.float32) if crop.size > 0 else np.zeros((40, 160, 3), dtype=np.float32)
 
-    def _drag_strip_left(self, span: float = 0.26, y: float = 0.89, duration: float = 0.52) -> bool:
-        """温和向左拖动底部奇波栏，终点 ±1px 低速微移将 Unity ScrollRect 速度归零消除惯性。"""
+    def _drag_strip_left(self, span: float = 0.26, y: float = 0.89, duration: float = 0.52) -> tuple[bool, bool]:
+        """温和向左拖动底部奇波栏，终点 ±1px 低速微移消除惯性；松手前多做一次视觉识别判断是否拉出右侧空白（物理触底）。
+
+        返回: (drag_ok, hit_elastic_end)
+        """
         hwnd = self.get_game_hwnd()
         if not hwnd or not active_and_send_mouse_delta(hwnd, only_activate=True):
-            return False
+            return False, False
         span = max(0.15, min(0.55, float(span)))
         from_x = min(0.75, 0.50 + span * 0.5)
         to_x = max(0.20, 0.50 - span * 0.5)
         w, h = self.width, self.height
         start = (round(from_x * w), round(y * h))
         end = (round(to_x * w), round(y * h))
+        hit_elastic_end = False
         click_down(hwnd, *start)
         try:
             human_sleep(self, 0.08)
@@ -382,25 +411,35 @@ class KiboCodexScanTask(BaseGameTask):
             for dx in (-1, 0, -1, 0):
                 ctypes.windll.user32.SetCursorPos(ex + dx, ey)
                 self.sleep(0.06)
+            # 在松手回弹前于最左端同步视觉采样：若右侧已露出空白背景，说明物理到达列表最末端
+            held_frame = self.next_frame()
+            hit_elastic_end = self._is_strip_right_empty(held_frame)
         finally:
             click_up(hwnd)
         human_sleep(self, 0.45)
-        return True
+        return True, hit_elastic_end
 
-    def _scroll_strip_next(self, before_frame, before_nos: tuple[str, ...], span: float) -> tuple[bool, list[tuple[float, str, object]]]:
+    def _scroll_strip_next(
+        self,
+        before_frame,
+        before_nos: tuple[str, ...],
+        span: float,
+    ) -> tuple[bool, bool, object, list[tuple[float, str, object]]]:
         if self._is_strip_right_empty(before_frame):
-            return False, []
+            return False, True, before_frame, []
 
         before_vis = self._strip_visual(before_frame)
-        self._drag_strip_left(span=span, y=0.89, duration=0.52)
+        drag_ok, hit_elastic_end = self._drag_strip_left(span=span, y=0.89, duration=0.52)
         after_frame = self.next_frame()
+        if not drag_ok:
+            return False, hit_elastic_end, after_frame, []
         after_vis = self._strip_visual(after_frame)
         strip_diff = float(np.mean(np.abs(after_vis - before_vis)))
         after_slots = self._read_strip_slots(after_frame)
         after_nos = tuple(no for _, no, _ in after_slots)
         # 用像素差(>=2.2)或编号变化判断是否挪动，彻底解决末尾只剩最后 1 张卡时 8x8 pHash 误判“未动”
         moved = (strip_diff >= 2.2) or (after_nos != before_nos)
-        return moved, after_slots
+        return moved, hit_elastic_end, after_frame, after_slots
 
     def _wait_detail_switched(
         self,
@@ -507,6 +546,33 @@ class KiboCodexScanTask(BaseGameTask):
         if init_slots:
             visited_card_hashes.append(init_slots[0][2])
         no_new_record_scrolls = 0
+        reached_elastic_end = False
+        checked_partial_right = False
+
+        def try_click_partial_right(check_frame, cur_slots) -> bool:
+            nonlocal current_no, current_raw, current_task_name, checked_partial_right
+            if checked_partial_right:
+                return False
+            partial = self._detect_right_edge_partial_card(check_frame, cur_slots)
+            if partial is None:
+                return False
+            checked_partial_right = True
+            px, phash = partial
+            if is_card_visited("", phash):
+                return False
+            self.log_info(f"[{element}] 触底复检发现最右边缘半截卡片 (x={px:.3f})，补点读取")
+            human_click(self, px, 0.892, jitter_rel=0.004, after_sleep=switch_wait)
+            switched = self._wait_detail_switched(
+                prev_no=current_no,
+                prev_header_raw=current_raw,
+                prev_task_name=current_task_name,
+                expected_no="",
+                timeout=2.0,
+            )
+            if switched:
+                current_no, current_raw, current_task_name = record_current(card_hash=phash)
+                return True
+            return False
 
         while True:
             watchdog.check(f"扫描 {element} 底部横栏")
@@ -555,20 +621,33 @@ class KiboCodexScanTask(BaseGameTask):
                 self.log_info(f"[{element}] 右侧已露出空背景，确认到达末尾")
                 break
 
+            if reached_elastic_end:
+                try_click_partial_right(frame, strip_slots)
+                self.log_info(f"[{element}] 左滑松手前已确认右侧空白并复检完末尾卡片，扫描结束")
+                break
+
             before_nos = tuple(no for _, no, _ in strip_slots)
-            moved, after_slots = self._scroll_strip_next(frame, before_nos, span=drag_span)
+            moved, hit_elastic_end, after_frame, after_slots = self._scroll_strip_next(frame, before_nos, span=drag_span)
+            if hit_elastic_end:
+                reached_elastic_end = True
+
             has_unvisited_after = any(not is_card_visited(no, chash) for _, no, chash in after_slots)
             if has_unvisited_after:
                 no_new_record_scrolls = 0
                 stall_scrolls = 0
                 continue
-            if not moved:
+
+            if reached_elastic_end or not moved:
+                try_click_partial_right(after_frame, after_slots)
+                if reached_elastic_end:
+                    self.log_info(f"[{element}] 左滑松手前已检测到右侧空白并复检完末尾卡片，确认到达末尾")
                 break
 
             no_new_record_scrolls += 1
-            if no_new_record_scrolls <= 2 and not self._is_strip_right_empty(self.next_frame()):
+            if no_new_record_scrolls <= 2 and not self._is_strip_right_empty(after_frame):
                 continue
 
+            try_click_partial_right(after_frame, after_slots)
             stall_scrolls += 1
             if stall_scrolls >= 1 or no_new_record_scrolls >= 2:
                 break
