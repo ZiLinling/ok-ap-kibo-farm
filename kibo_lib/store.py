@@ -62,6 +62,22 @@ _SMALL_KANA_TRANS = str.maketrans({
     "ゃ": "や", "ゅ": "ゆ", "ょ": "よ", "っ": "つ",
     "口": "ロ", "力": "カ", "工": "エ", "夕": "タ", "二": "ニ", "一": "ー",
 })
+# 常见日文新字体 / 繁体 → 简体统一表，抵消 PaddleOCR 简繁日混认（如 蒜絨/蒜绒、青華の幼狐/青华の幼狐）
+_KANJI_VARIANT_TRANS = str.maketrans({
+    "黒": "黑", "絨": "绒", "鳥": "鸟", "憤": "愤", "華": "华",
+    "霊": "灵", "靈": "灵", "無": "无", "獄": "狱", "夢": "梦",
+    "龍": "龙", "竜": "龙", "風": "风", "氷": "冰", "闇": "暗",
+    "獸": "兽", "獣": "兽", "櫻": "樱", "桜": "樱", "劍": "剑",
+    "剣": "剑", "鐵": "铁", "鉄": "铁", "圓": "圆", "円": "圆",
+    "雙": "双", "鳳": "凤", "鳴": "鸣", "鶴": "鹤", "龜": "龟",
+    "亀": "龟", "貓": "猫", "螢": "萤", "蛍": "萤", "電": "电",
+    "雲": "云", "霧": "雾", "嵐": "岚", "焔": "焰", "凍": "冻",
+    "蒼": "苍", "紅": "红", "銀": "银", "聖": "圣", "姫": "姬",
+    "綺": "绮", "異": "异", "陽": "阳", "陰": "阴", "葉": "叶",
+    "藍": "蓝", "緑": "绿", "綠": "绿", "黃": "黄", "萬": "万",
+    "寶": "宝", "國": "国", "頭": "头", "飛": "飞", "馬": "马",
+    "魚": "鱼", "貝": "贝", "蟲": "虫", "齒": "齿",
+})
 
 
 def get_state_file_path() -> Path:
@@ -129,13 +145,14 @@ def kibo_no_sort_key(no: str) -> tuple[int, str]:
 
 
 def normalize_kibo_name(raw: str) -> str:
-    """规范化奇波中/日文名：去空白与异色前缀、统一长音、剥离日文浊点/半浊点与大小假名差异。"""
+    """规范化奇波中/日文名：去空白与异色前缀、统一简繁日汉字与长音、剥离日文浊点/半浊点与大小假名差异。"""
     text = unicodedata.normalize("NFKC", str(raw or "")).strip()
     text = _SPACE_RE.sub("", text)
     text = _PREFIX_RE.sub("", text)
     text = _DASH_RE.sub("ー", text)
     decomposed = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in decomposed if ch not in ("\u3099", "\u309a"))
+    text = text.translate(_KANJI_VARIANT_TRANS)
     # 仅对含日文假名的字符串做片假名相似字归一，避免影响纯中文奇波名（如「一口」「大力」等）
     has_kana = any("\u3040" <= ch <= "\u30ff" for ch in text)
     return text.translate(_SMALL_KANA_TRANS) if has_kana else text
@@ -177,6 +194,34 @@ def match_name_in_box(candidate: str, target: str, allow_merged: bool = False) -
 
 def names_match(candidate: str, target: str) -> float:
     return match_name_in_box(candidate, target)[0]
+
+
+def is_claimed_by_other_entry(
+    candidate: str,
+    target_entry: KiboEntry,
+    target_score: float,
+    all_entries: dict[str, KiboEntry],
+    *,
+    allow_merged: bool = False,
+) -> tuple[bool, str, float]:
+    """全图鉴最优归属校验：防止进化链短名串台（例如把 クックルク 误认成 クックル）。"""
+    if allow_merged or target_score >= 0.99 or not all_entries:
+        return False, "", 0.0
+    target_norm = normalize_kibo_name(target_entry.name)
+    best_other_label = ""
+    best_other_score = 0.0
+    for other in all_entries.values():
+        if other.no == target_entry.no:
+            continue
+        if normalize_kibo_name(other.name) == target_norm:
+            continue
+        s, _ = match_name_in_box(candidate, other.name, allow_merged=False)
+        if s > best_other_score:
+            best_other_score = s
+            best_other_label = f"{other.no} {other.name}"
+    if best_other_score >= max(0.90, target_score + 0.05):
+        return True, best_other_label, best_other_score
+    return False, "", best_other_score
 
 
 @dataclass

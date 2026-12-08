@@ -19,7 +19,9 @@ try:
         KiboEntry,
         KiboFarmStore,
         element_matches_text,
+        is_claimed_by_other_entry,
         match_name_in_box,
+        normalize_kibo_name,
         parse_element_list,
     )
 except ImportError:
@@ -35,7 +37,9 @@ except ImportError:
         KiboEntry,
         KiboFarmStore,
         element_matches_text,
+        is_claimed_by_other_entry,
         match_name_in_box,
+        normalize_kibo_name,
         parse_element_list,
     )
 
@@ -700,8 +704,14 @@ class AbyssKiboFarmTask(BaseGameTask):
         for _ in range(10):
             watchdog.check(f"深渊筛选查找{element}")
             frame = self.next_frame()
+            fh = frame.shape[0] if frame is not None else self.height
             boxes = self.ocr(0.22, 0.30, 0.78, 0.76, frame=frame, threshold=0.28)
-            target_box = next((b for b in boxes if b.name and element_matches_text(element, b.name)), None)
+            for b in boxes:
+                if b.name and element_matches_text(element, b.name):
+                    cy_rel = (b.y + b.height * 0.5) / max(1, fh)
+                    if 0.315 <= cy_rel <= 0.745:
+                        target_box = b
+                        break
             if target_box is not None:
                 break
             self.scroll_relative(0.50, 0.52, -5)
@@ -713,14 +723,16 @@ class AbyssKiboFarmTask(BaseGameTask):
             watchdog.record_failure(f"深渊筛选未找到{element}")
             return False
 
+        self.log_info(f"深渊筛选命中「{target_box.name}」，点击勾选")
         human_click(self, target_box, after_sleep=0.30)
 
         for confirm_try in range(3):
             watchdog.check(f"确认深渊筛选({element})")
             frame = self.next_frame()
             if not self._is_abyss_filter_modal_open(frame):
+                watchdog.beat()
                 return True
-            confirm_boxes = self.ocr(0.65, 0.77, 0.85, 0.86, frame=frame, threshold=0.22, target_height=1440)
+            confirm_boxes = self.ocr(0.65, 0.77, 0.85, 0.86, frame=frame, threshold=0.25)
             confirm_btn = next((b for b in confirm_boxes if b.name and ("確認" in b.name or "确认" in b.name)), None)
             if confirm_btn is not None:
                 human_click(self, confirm_btn, after_sleep=0.55)
@@ -728,6 +740,7 @@ class AbyssKiboFarmTask(BaseGameTask):
                 human_click(self, 0.746, 0.815, jitter_rel=0.008, after_sleep=0.55)
 
             if not self._is_abyss_filter_modal_open(self.next_frame()):
+                watchdog.beat()
                 return True
             self.log_info(f"第 {confirm_try + 1} 次点击筛选确认后弹窗仍开着，补点一次")
 
@@ -763,6 +776,18 @@ class AbyssKiboFarmTask(BaseGameTask):
         sx, sy = self._slot_pos(slot_idx)
         return self._crop_rel(frame, sx - 0.024, sy - 0.040, sx + 0.024, sy + 0.040)
 
+    _HOUSE_LABEL_RE = re.compile(r"(?:小屋|ハウス|仓库|倉庫|ボックス|box|\d+号)", re.IGNORECASE)
+
+    def _read_kibo_house_label(self, frame) -> str:
+        """读取左侧奇波抽屉顶部的分仓名称（如 奇波小屋1号 / キボハウス1）；筛选合并时若未显示则返回空串。"""
+        if frame is None:
+            return ""
+        boxes = self.ocr(0.180, 0.172, 0.286, 0.220, frame=frame, threshold=0.28)
+        text = "".join((b.name or "").strip() for b in sorted(boxes, key=lambda b: b.x))
+        if text and self._HOUSE_LABEL_RE.search(text):
+            return text
+        return ""
+
     def _equip_one_slot_from_element(
         self,
         slot_idx: int,
@@ -791,125 +816,204 @@ class AbyssKiboFarmTask(BaseGameTask):
         if self._is_kibo_drawer_open(frame) and not self._is_show_name_enabled(frame):
             human_click(self, 0.392, 0.170, jitter_rel=0.003, after_sleep=0.35)
 
-        stall_count = 0
-        prev_grid = None
-        prev_labels: tuple[str, ...] | None = None
-        reached_bottom = False
+        visited_houses: set[str] = set()
         saw_valid_labels = 0
         failed_nos_this_pass: set[str] = set()
+        near_misses: dict[str, tuple[str, float]] = {}
+        completed_all_houses = False
 
-        for scroll_page in range(60):
-            watchdog.check(f"槽位{slot_idx + 1}在{element}选奇波")
-            self.info_set("当前状态", f"槽位{slot_idx + 1}·{element}选奇波(第{scroll_page + 1}屏)")
+        for house_pass in range(8):
             frame = self.next_frame()
-            if self._is_abyss_filter_modal_open(frame) or not self._is_kibo_drawer_open(frame):
-                self.log_info("[警告] 扫屏时奇波抽屉不可见（可能被筛选弹窗遮挡），终止本属性扫描以免误标")
-                return None
+            cur_house = self._read_kibo_house_label(frame)
+            if cur_house:
+                visited_houses.add(cur_house)
 
-            h, w = frame.shape[:2]
-            boxes = self.ocr(
-                0.020, 0.235, 0.425, 0.840,
-                frame=frame,
-                threshold=0.25,
-                target_height=1800,
-            )
-            saw_valid_labels += len(boxes)
+            stall_count = 0
+            no_new_name_streak = 0
+            prev_grid = None
+            prev_label_set: set[str] = set()
+            seen_labels_all: set[str] = set()
+            reached_bottom = False
+            house_tag = f"·{cur_house}" if cur_house else ""
 
-            best_hit: tuple[KiboEntry, object, float, float] | None = None
-            for box in sorted(boxes, key=lambda b: (b.y, b.x)):
-                text = (box.name or "").strip()
-                if not text:
-                    continue
-                is_wide_merged = (box.width / w) >= 0.088
-                for entry in remaining_by_no.values():
-                    if entry.no in failed_nos_this_pass:
-                        continue
-                    score, center_ratio = match_name_in_box(text, entry.name, allow_merged=is_wide_merged)
-                    if score >= 0.78 and (best_hit is None or score > best_hit[2]):
-                        best_hit = (entry, box, score, center_ratio)
+            for scroll_page in range(55):
+                watchdog.check(f"槽位{slot_idx + 1}在{element}选奇波")
+                self.info_set("当前状态", f"槽位{slot_idx + 1}·{element}{house_tag}(第{scroll_page + 1}屏)")
+                frame = self.next_frame()
+                if self._is_abyss_filter_modal_open(frame) or not self._is_kibo_drawer_open(frame):
+                    self.log_info("[警告] 扫屏时奇波抽屉不可见（可能被筛选弹窗遮挡），终止本属性扫描以免误标")
+                    return None
 
-            if best_hit is not None:
-                entry, box, score, center_ratio = best_hit
-                cx = (box.x + box.width * center_ratio) / w
-                cy = (box.y + box.height * 0.5) / h
-                click_y = max(0.255, cy - 0.032)
-
-                if self._is_card_equipped_in_current_slot(frame, cx, click_y) and self._is_right_slot_occupied(frame, slot_idx):
-                    self.log_info(
-                        f"槽位 {slot_idx + 1} 当前已装备「{box.name}」({entry.no} {entry.name})，跳过点击防止误卸"
-                    )
-                    watchdog.beat()
-                    return entry
-
-                before_patch = self._slot_kibo_patch(frame, slot_idx).astype(np.float32)
-                self.log_info(
-                    f"槽位 {slot_idx + 1} 命中「{box.name}」({entry.no} {entry.name}, 分={score:.2f}, pos=({cx:.3f},{click_y:.3f}))，单击装备"
+                h, w = frame.shape[:2]
+                boxes = self.ocr(
+                    0.020, 0.228, 0.428, 0.848,
+                    frame=frame,
+                    threshold=0.25,
+                    target_height=1800,
                 )
+                saw_valid_labels += len(boxes)
 
-                equipped_ok = False
-                for try_idx, py in enumerate((click_y, max(0.255, cy - 0.020), click_y)):
-                    human_click(self, cx, py, jitter_rel=0.005, down_time=0.075, after_sleep=0.55)
-
-                    after_frame = self.next_frame()
-                    confirm_btn = self._find_confirm_popup(after_frame, confirm_pattern)
-                    if confirm_btn is not None:
-                        self.log_info("检测到替换确认弹窗，点击确认")
-                        human_click(self, confirm_btn, after_sleep=0.55)
-                        after_frame = self.next_frame()
-
-                    occupied = self._is_right_slot_occupied(after_frame, slot_idx)
-                    if not occupied:
-                        self.log_info(f"[反验证] 槽位 {slot_idx + 1} 点击后为空槽（可能触发了卸下），立即重点击装回 {entry.name}")
+                best_hit: tuple[KiboEntry, object, float, float] | None = None
+                for box in sorted(boxes, key=lambda b: (b.y, b.x)):
+                    text = (box.name or "").strip()
+                    if not text:
                         continue
+                    is_wide_merged = (box.width / w) >= 0.088
+                    for entry in remaining_by_no.values():
+                        if entry.no in failed_nos_this_pass:
+                            continue
+                        score, center_ratio = match_name_in_box(text, entry.name, allow_merged=is_wide_merged)
+                        if score >= 0.78:
+                            claimed, other_lbl, other_sc = is_claimed_by_other_entry(
+                                text, entry, score, store.entries, allow_merged=is_wide_merged
+                            )
+                            if claimed:
+                                continue
+                            if best_hit is None or score > best_hit[2]:
+                                best_hit = (entry, box, score, center_ratio)
+                        elif score >= 0.55:
+                            prev_nm = near_misses.get(entry.no)
+                            if prev_nm is None or score > prev_nm[1]:
+                                near_misses[entry.no] = (text, score)
 
-                    if self._is_card_equipped_in_current_slot(after_frame, cx, click_y):
-                        self.log_info(f"槽位 {slot_idx + 1} 卡片亮起青蓝框且右侧已装奇波，确认装备 {entry.name}")
-                        equipped_ok = True
-                        break
+                if best_hit is not None:
+                    entry, box, score, center_ratio = best_hit
+                    cx = (box.x + box.width * center_ratio) / w
+                    cy = (box.y + box.height * 0.5) / h
+                    click_y = min(0.810, max(0.252, cy - 0.032))
 
-                    after_patch = self._slot_kibo_patch(after_frame, slot_idx).astype(np.float32)
-                    diff = (
-                        float(np.mean(np.abs(after_patch - before_patch)))
-                        if after_patch.shape == before_patch.shape and before_patch.size > 0
-                        else 0.0
+                    if self._is_card_equipped_in_current_slot(frame, cx, click_y) and self._is_right_slot_occupied(frame, slot_idx):
+                        self.log_info(
+                            f"槽位 {slot_idx + 1} 当前已装备「{box.name}」({entry.no} {entry.name})，跳过点击防止误卸"
+                        )
+                        watchdog.beat()
+                        return entry
+
+                    before_patch = self._slot_kibo_patch(frame, slot_idx).astype(np.float32)
+                    self.log_info(
+                        f"槽位 {slot_idx + 1} 命中「{box.name}」({entry.no} {entry.name}, 分={score:.2f}, pos=({cx:.3f},{click_y:.3f}))，单击装备"
                     )
-                    if diff >= 8.0:
-                        self.log_info(f"槽位 {slot_idx + 1} 右侧头像已变化 (diff={diff:.1f}) 且有 Lv 徽标，确认装备 {entry.name}")
-                        equipped_ok = True
-                        break
 
-                    self.log_info(f"槽位 {slot_idx + 1} 第 {try_idx + 1} 次点击未换上 (diff={diff:.1f})，重试点击")
+                    equipped_ok = False
+                    for try_idx, py in enumerate((click_y, min(0.810, max(0.252, cy - 0.020)), click_y)):
+                        human_click(self, cx, py, jitter_rel=0.005, down_time=0.075, after_sleep=0.55)
 
-                if equipped_ok:
+                        after_frame = self.next_frame()
+                        confirm_btn = self._find_confirm_popup(after_frame, confirm_pattern)
+                        if confirm_btn is not None:
+                            self.log_info("检测到替换确认弹窗，点击确认")
+                            human_click(self, confirm_btn, after_sleep=0.55)
+                            after_frame = self.next_frame()
+
+                        occupied = self._is_right_slot_occupied(after_frame, slot_idx)
+                        if not occupied:
+                            self.log_info(f"[反验证] 槽位 {slot_idx + 1} 点击后为空槽（可能触发了卸下），立即重点击装回 {entry.name}")
+                            continue
+
+                        if self._is_card_equipped_in_current_slot(after_frame, cx, click_y):
+                            self.log_info(f"槽位 {slot_idx + 1} 卡片亮起青蓝框且右侧已装奇波，确认装备 {entry.name}")
+                            equipped_ok = True
+                            break
+
+                        after_patch = self._slot_kibo_patch(after_frame, slot_idx).astype(np.float32)
+                        diff = (
+                            float(np.mean(np.abs(after_patch - before_patch)))
+                            if after_patch.shape == before_patch.shape and before_patch.size > 0
+                            else 0.0
+                        )
+                        if diff >= 8.0:
+                            self.log_info(f"槽位 {slot_idx + 1} 右侧头像已变化 (diff={diff:.1f}) 且有 Lv 徽标，确认装备 {entry.name}")
+                            equipped_ok = True
+                            break
+
+                        self.log_info(f"槽位 {slot_idx + 1} 第 {try_idx + 1} 次点击未换上 (diff={diff:.1f})，重试点击")
+
+                    if equipped_ok:
+                        watchdog.beat()
+                        return entry
+
+                    self.log_info(f"[跳过本只] 槽位 {slot_idx + 1} 尝试装备 {entry.no} {entry.name} 未生效，改选其他奇波")
+                    failed_nos_this_pass.add(entry.no)
+                    continue
+
+                cur_grid = cv2.resize(self._crop_rel(frame, 0.03, 0.25, 0.41, 0.82), (160, 160)).astype(np.float32)
+                cur_label_set = {
+                    normalize_kibo_name(b.name)
+                    for b in boxes
+                    if b.name and len(normalize_kibo_name(b.name)) >= 2 and not b.name.strip().lower().startswith("lv")
+                }
+                new_labels = cur_label_set - seen_labels_all
+                seen_labels_all.update(cur_label_set)
+
+                if prev_grid is not None:
+                    grid_diff = float(np.mean(np.abs(cur_grid - prev_grid)))
+                    union_cnt = len(cur_label_set | prev_label_set)
+                    overlap = (len(cur_label_set & prev_label_set) / union_cnt) if union_cnt > 0 else 1.0
+
+                    # 像素几乎纹丝不动(<1.2)时无视个别 OCR 抖动直接判停；否则结合名字重合度判底
+                    is_stalled = (
+                        grid_diff < 1.2
+                        or (grid_diff < 4.5 and overlap >= 0.80)
+                        or (grid_diff < 3.0 and len(new_labels) == 0)
+                    )
+                    if is_stalled:
+                        stall_count += 1
+                        self.log_info(
+                            f"[{element}{house_tag}] 第{scroll_page + 1}屏疑似触底 "
+                            f"(grid_diff={grid_diff:.2f}, overlap={overlap:.2f}, new={len(new_labels)}, stall={stall_count}/2)"
+                        )
+                        if stall_count >= 2:
+                            reached_bottom = True
+                            break
+                    else:
+                        stall_count = 0
+                        if len(new_labels) > 0:
+                            no_new_name_streak = 0
+                            watchdog.beat()
+                        else:
+                            no_new_name_streak += 1
+                            if no_new_name_streak >= 4 and grid_diff < 6.0:
+                                self.log_info(
+                                    f"[{element}{house_tag}] 第{scroll_page + 1}屏连续无新名字且画面基本静止 "
+                                    f"(grid_diff={grid_diff:.2f})，判定已滚到底"
+                                )
+                                reached_bottom = True
+                                break
+                            if grid_diff >= 6.0:
+                                watchdog.beat()
+                prev_grid = cur_grid
+                prev_label_set = cur_label_set
+
+                # 小步幅重叠滚动(-3格 ≈ 1.5行)，保证每行奇波至少完整出现 2~3 屏，大幅降低边缘裁切与 OCR 漏读
+                self.scroll_relative(0.22, 0.52, -3)
+                human_sleep(self, 0.42)
+
+            if not reached_bottom:
+                break
+
+            # 若存在多个奇波小屋分页，尝试点右侧「>」切换下一个小屋继续找；若无分页或已绕回则结束
+            if cur_house:
+                human_click(self, 0.289, 0.200, jitter_rel=0.003, after_sleep=0.45)
+                next_house = self._read_kibo_house_label(self.next_frame())
+                if next_house and next_house not in visited_houses:
+                    self.log_info(f"[{element}] 切换到下一个奇波仓库「{next_house}」继续查找")
                     watchdog.beat()
-                    return entry
+                    continue
+            completed_all_houses = True
+            break
 
-                self.log_info(f"[跳过本只] 槽位 {slot_idx + 1} 尝试装备 {entry.no} {entry.name} 未生效，改选其他奇波")
-                failed_nos_this_pass.add(entry.no)
-                continue
-
-            cur_grid = cv2.resize(self._crop_rel(frame, 0.03, 0.25, 0.41, 0.82), (160, 160)).astype(np.float32)
-            cur_labels = tuple((b.name or "").strip() for b in boxes if (b.name or "").strip())
-            if prev_grid is not None:
-                grid_diff = float(np.mean(np.abs(cur_grid - prev_grid)))
-                if grid_diff < 2.5 and cur_labels == prev_labels:
-                    stall_count += 1
-                    if stall_count >= 3:
-                        reached_bottom = True
-                        break
-                else:
-                    stall_count = 0
-            prev_grid = cur_grid
-            prev_labels = cur_labels
-
-            self.scroll_relative(0.22, 0.52, -6)
-            human_sleep(self, 0.42)
-
-        if reached_bottom and saw_valid_labels >= 3 and remaining_by_no:
+        if completed_all_houses and saw_valid_labels >= 3 and remaining_by_no:
             truly_missing = [e for e in remaining_by_no.values() if e.no not in failed_nos_this_pass]
             if truly_missing:
                 missing_names = ", ".join(f"{e.no} {e.name}" for e in truly_missing)
                 self.log_info(f"[{element}] 已滚到底，以下 {len(truly_missing)} 只在仓库中未找到将跳过: {missing_names}")
+                nm_notes = [
+                    f"{e.no} {e.name}≈{near_misses[e.no][0]}({near_misses[e.no][1]:.2f})"
+                    for e in truly_missing
+                    if e.no in near_misses
+                ]
+                if nm_notes:
+                    self.log_info(f"[{element}] 疑似 OCR 近似未达阈值: {', '.join(nm_notes[:8])}")
                 for entry in truly_missing:
                     store.mark_missing(entry.no)
                 watchdog.beat()

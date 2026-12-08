@@ -308,7 +308,7 @@ class KiboCodexScanTask(BaseGameTask):
     def _detect_unlocked_card_centers(self, frame) -> list[float]:
         """通过右上角青蓝徽章连通域定位所有完整已解锁卡片中心 X，不依赖 OCR 彻底避免漏卡。"""
         h, w = frame.shape[:2]
-        band = self._crop_rel(frame, 0.18, 0.812, 0.84, 0.858)
+        band = self._crop_rel(frame, 0.18, 0.812, 0.855, 0.858)
         if band.size == 0:
             return []
         hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
@@ -322,7 +322,7 @@ class KiboCodexScanTask(BaseGameTask):
                 continue
             bx = (centroids[i][0] + 0.18 * w) / w
             cx = bx - 0.027
-            if 0.195 <= cx <= 0.815 and self._has_colored_card_body(frame, cx):
+            if 0.195 <= cx <= 0.828 and self._has_colored_card_body(frame, cx):
                 centers.append(cx)
         centers.sort()
         deduped: list[float] = []
@@ -340,11 +340,11 @@ class KiboCodexScanTask(BaseGameTask):
         if not card_cxs:
             return []
 
-        boxes = self.ocr(0.172, 0.810, 0.845, 0.858, frame=frame, threshold=0.22)
+        boxes = self.ocr(0.172, 0.810, 0.858, 0.858, frame=frame, threshold=0.22)
         h, w = frame.shape[:2]
         cx_to_no: dict[int, str] = {}
         for box in sorted(boxes, key=lambda b: b.x):
-            if (box.x + box.width) / w >= 0.838:
+            if (box.x + box.width) / w >= 0.852:
                 continue
             no = normalize_kibo_no(box.name or "")
             if not no:
@@ -359,9 +359,9 @@ class KiboCodexScanTask(BaseGameTask):
             for i, cx in enumerate(card_cxs)
         ]
 
-    def _strip_hash(self, frame):
-        crop = self._crop_rel(frame, 0.19, 0.82, 0.82, 0.94)
-        return perceptual_hash(crop)
+    def _strip_visual(self, frame) -> np.ndarray:
+        crop = self._crop_rel(frame, 0.19, 0.82, 0.84, 0.94)
+        return cv2.resize(crop, (160, 40)).astype(np.float32) if crop.size > 0 else np.zeros((40, 160, 3), dtype=np.float32)
 
     def _drag_strip_left(self, span: float = 0.26, y: float = 0.89, duration: float = 0.52) -> bool:
         """温和向左拖动底部奇波栏，终点 ±1px 低速微移将 Unity ScrollRect 速度归零消除惯性。"""
@@ -387,17 +387,20 @@ class KiboCodexScanTask(BaseGameTask):
         human_sleep(self, 0.45)
         return True
 
-    def _scroll_strip_next(self, before_frame, before_nos: tuple[str, ...], span: float) -> tuple[bool, tuple[str, ...]]:
+    def _scroll_strip_next(self, before_frame, before_nos: tuple[str, ...], span: float) -> tuple[bool, list[tuple[float, str, object]]]:
         if self._is_strip_right_empty(before_frame):
-            return False, before_nos
+            return False, []
 
-        before_h = self._strip_hash(before_frame)
+        before_vis = self._strip_visual(before_frame)
         self._drag_strip_left(span=span, y=0.89, duration=0.52)
         after_frame = self.next_frame()
-        after_h = self._strip_hash(after_frame)
-        after_nos = tuple(no for _, no, _ in self._read_strip_slots(after_frame))
-        moved = hamming_distance(before_h, after_h) > 3 and after_nos != before_nos
-        return moved, after_nos
+        after_vis = self._strip_visual(after_frame)
+        strip_diff = float(np.mean(np.abs(after_vis - before_vis)))
+        after_slots = self._read_strip_slots(after_frame)
+        after_nos = tuple(no for _, no, _ in after_slots)
+        # 用像素差(>=2.2)或编号变化判断是否挪动，彻底解决末尾只剩最后 1 张卡时 8x8 pHash 误判“未动”
+        moved = (strip_diff >= 2.2) or (after_nos != before_nos)
+        return moved, after_slots
 
     def _wait_detail_switched(
         self,
@@ -553,13 +556,17 @@ class KiboCodexScanTask(BaseGameTask):
                 break
 
             before_nos = tuple(no for _, no, _ in strip_slots)
-            moved, _ = self._scroll_strip_next(frame, before_nos, span=drag_span)
+            moved, after_slots = self._scroll_strip_next(frame, before_nos, span=drag_span)
+            has_unvisited_after = any(not is_card_visited(no, chash) for _, no, chash in after_slots)
+            if has_unvisited_after:
+                no_new_record_scrolls = 0
+                stall_scrolls = 0
+                continue
             if not moved:
                 break
 
             no_new_record_scrolls += 1
-            if any(not is_card_visited(no, chash) for _, no, chash in self._read_strip_slots(self.next_frame())) and no_new_record_scrolls <= 3:
-                stall_scrolls = 0
+            if no_new_record_scrolls <= 2 and not self._is_strip_right_empty(self.next_frame()):
                 continue
 
             stall_scrolls += 1
